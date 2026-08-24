@@ -14,7 +14,8 @@ Pi ships with provider plumbing but no built-in search. Most extensions either (
 | Provider | Native backend | Auth source |
 |---|---|---|
 | **claude-bridge** (Claude Code subscription) | Claude Code's `WebSearch` / `WebFetch` (via `@anthropic-ai/claude-agent-sdk`) | Your `claude` CLI login |
-| **zai** (GLM) | ZAI MCP `web_search_prime` (included in Coding Plans, *not* the separate paid Web Search API) | `ZAI_API_KEY` |
+| **zai** (GLM, global) | ZAI MCP `web_search_prime` (included in Coding Plans, *not* the separate paid Web Search API) | `ZAI_API_KEY` |
+| **zai-coding-cn** (GLM, China) | Zhipu MCP `web_search_prime` on `open.bigmodel.cn` | `ZAI_CODING_CN_API_KEY` |
 | **anthropic** | `web_search_20250305` server tool | `ANTHROPIC_API_KEY` |
 | **google** (Gemini) | `google_search` grounding tool | `GEMINI_API_KEY` |
 | **openai** | Responses API `web_search` tool | `OPENAI_API_KEY` |
@@ -67,7 +68,8 @@ async function doSearch(query, provider, model, baseUrl, signal) {
   const cap = PROVIDERS[provider];
   if (cap?.nativeSearch && hasAuth) {
     switch (provider) {
-      case "zai":           return zaiSearch(query, apiKey, signal);
+      case "zai":
+      case "zai-coding-cn": return zaiSearch(query, apiKey, nativeSearchUrl, signal);
       case "google":        return googleSearch(query, model, apiKey, signal);
       case "openai":        return openaiSearch(query, model, apiKey, signal);
       case "xai":           return xaiSearch(query, model, apiKey, signal);

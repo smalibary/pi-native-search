@@ -24,6 +24,9 @@
   "bugs": {
     "url": "https://github.com/smalibary/pi-native-search/issues"
   },
+  "scripts": {
+    "test": "tsx --test test/native-search.test.ts"
+  },
   "engines": {
     "node": ">=20"
   },
@@ -42,6 +45,9 @@
     "pi-claude-bridge": {
       "optional": true
     }
+  },
+  "devDependencies": {
+    "tsx": "^4.23.12"
   },
   "pi": {
     "extensions": [
