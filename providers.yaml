@@ -46,6 +46,13 @@ providers:
     native_fetch: true
     search_type: "zai_search"
 
+  zai-coding-cn:
+    name: "ZAI Coding Plan (China)"
+    native_search: true
+    native_fetch: true
+    # Uses the mainland China Web Search Prime MCP endpoint
+    search_type: "zai_search"
+
   # --- Providers that need HTTP-based fallback ---
   anthropic:
     name: "Anthropic"
