@@ -3,7 +3,7 @@
  *
  * Adds web_search and web_fetch tools to pi.
  * Uses the current provider's native web search API when available
- * (ZAI, Google, OpenAI, xAI, Anthropic, Ollama, Ollama Cloud), falls back to DuckDuckGo otherwise.
+ * (ZAI, Google, OpenAI, GitHub Copilot, xAI, Anthropic, Ollama, Ollama Cloud), falls back to DuckDuckGo otherwise.
  * ZAI search uses the Web Search Prime MCP endpoint (included in
  * Coding Plans) rather than the separate paid Web Search API.
  *
@@ -167,7 +167,7 @@ const PROVIDERS: Record<
   },
   "github-copilot": {
     name: "GitHub Copilot",
-    nativeSearch: false,
+    nativeSearch: true,
     nativeFetch: false,
     envKey: "",
   },
@@ -223,6 +223,29 @@ function saveConfig(config: SearchConfig) {
 }
 
 // ─── API Key ──────────────────────────────────────────────────────────────────
+
+interface CopilotAuth {
+  token: string;
+  baseUrl: string;
+}
+
+function getCopilotAuth(): CopilotAuth | undefined {
+  try {
+    const authPath = join(getAgentDir(), "auth.json");
+    if (!existsSync(authPath)) return undefined;
+    const entry = JSON.parse(readFileSync(authPath, "utf-8"))["github-copilot"];
+    if (entry?.type !== "oauth" || typeof entry.access !== "string" || !entry.access)
+      return undefined;
+    const proxyHost = entry.access.match(/proxy-ep=([^;]+)/)?.[1];
+    const baseUrl = proxyHost
+      ? `https://${proxyHost.replace(/^proxy\./, "api.")}`
+      : typeof entry.enterpriseUrl === "string" && entry.enterpriseUrl
+        ? `https://copilot-api.${entry.enterpriseUrl}`
+        : "https://api.individual.githubcopilot.com";
+    return { token: entry.access, baseUrl };
+  } catch {}
+  return undefined;
+}
 
 function getApiKey(provider: string): string | undefined {
   const cap = PROVIDERS[provider];
@@ -380,24 +403,35 @@ async function zaiSearch(
 
 // ─── Anthropic Web Search ─────────────────────────────────────────────────────
 
+interface SearchApiConfig {
+  apiKey: string;
+  baseUrl?: string;
+  headers?: HeadersInit;
+}
+
 async function anthropicSearch(
   query: string,
   model: string,
-  apiKey: string,
-  baseUrl: string,
+  config: SearchApiConfig,
   signal?: AbortSignal,
 ): Promise<string> {
-  const url = baseUrl
-    ? `${baseUrl.replace(/\/+$/, "")}/v1/messages`
-    : "https://api.anthropic.com/v1/messages";
+  const base = (config.baseUrl || "https://api.anthropic.com").replace(/\/+$/, "");
+  const url = base.endsWith("/v1") ? `${base}/messages` : `${base}/v1/messages`;
+  const headers = new Headers(config.headers);
+  headers.set("Content-Type", "application/json");
+  if (
+    config.apiKey &&
+    !headers.has("x-api-key") &&
+    !headers.has("authorization") &&
+    !headers.has("api-key")
+  )
+    headers.set("x-api-key", config.apiKey);
+  if (!headers.has("anthropic-version"))
+    headers.set("anthropic-version", "2023-06-01");
   const res = await fetch(url, {
     method: "POST",
     signal,
-    headers: {
-      "Content-Type": "application/json",
-      "x-api-key": apiKey,
-      "anthropic-version": "2023-06-01",
-    },
+    headers,
     body: JSON.stringify({
       model,
       max_tokens: 4096,
@@ -405,9 +439,10 @@ async function anthropicSearch(
       tools: [{ type: "web_search_20250305", name: "web_search" }],
     }),
   });
-  if (!res.ok)
-    throw new Error(`Anthropic ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const data = (await res.json()) as any;
+  if (data.type === "error" || data.error)
+    throw new Error("Anthropic search did not complete.");
 
   const parts: string[] = [];
   const sources: { title: string; url: string }[] = [];
@@ -415,17 +450,14 @@ async function anthropicSearch(
   for (const block of data.content || []) {
     if (block.type === "text") {
       parts.push(block.text);
+      for (const cit of block.citations || []) {
+        if (cit.type === "web_search_result_location")
+          sources.push({ title: cit.title || "", url: cit.url || "" });
+      }
     } else if (block.type === "web_search_tool_result") {
       for (const result of block.content || []) {
-        if (result.type === "web_search_result") {
+        if (result.type === "web_search_result")
           sources.push({ title: result.title || "", url: result.url || "" });
-        }
-      }
-    } else if (block.type === "text" && block.citations) {
-      for (const cit of block.citations || []) {
-        if (cit.type === "web_search_result_location") {
-          sources.push({ title: cit.title || "", url: cit.url || "" });
-        }
       }
     }
   }
@@ -472,40 +504,117 @@ async function googleSearch(
   return parts.join("\n") || "No results found.";
 }
 
+interface ResponsesOutput {
+  status?: string;
+  error?: unknown;
+  output?: Array<{
+    type?: string;
+    content?: Array<{
+      text?: string;
+      annotations?: Array<{ type?: string; title?: string; url?: string }>;
+    }>;
+  }>;
+}
+
+function formatResponsesOutput(data: ResponsesOutput): string {
+  if (data.error || (data.status && data.status !== "completed"))
+    throw new Error("Responses search did not complete.");
+  const parts: string[] = [];
+  for (const item of data.output ?? []) {
+    const content = item.content?.[0];
+    if (item.type !== "message" || !content?.text) continue;
+    parts.push(content.text);
+    const urls =
+      content.annotations
+        ?.filter((annotation) => annotation.type === "url_citation")
+        .map((annotation) => `- [${annotation.title}](${annotation.url})`) ?? [];
+    if (urls.length) {
+      parts.push("\n## Sources:");
+      parts.push(...urls.slice(0, 8));
+    }
+  }
+  return parts.join("\n") || "No results found.";
+}
+
 async function openaiSearch(
   query: string,
   model: string,
-  apiKey: string,
+  config: SearchApiConfig,
   signal?: AbortSignal,
 ): Promise<string> {
-  const res = await fetch("https://api.openai.com/v1/responses", {
+  const headers = new Headers(config.headers);
+  headers.set("Content-Type", "application/json");
+  if (
+    config.apiKey &&
+    !headers.has("authorization") &&
+    !headers.has("x-api-key") &&
+    !headers.has("api-key")
+  )
+    headers.set("Authorization", `Bearer ${config.apiKey}`);
+  const baseUrl = (config.baseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
+  const res = await fetch(`${baseUrl}/responses`, {
     method: "POST",
     signal,
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
+    headers,
     body: JSON.stringify({
       model,
       tools: [{ type: "web_search" }],
       input: query,
     }),
   });
-  if (!res.ok)
-    throw new Error(`OpenAI ${res.status}: ${(await res.text()).slice(0, 200)}`);
-  const data = (await res.json()) as any;
-  const parts: string[] = [];
-  for (const item of data.output || []) {
-    if (item.type === "message" && item.content?.[0]?.text) {
-      parts.push(item.content[0].text);
-      const urls =
-        item.content[0].annotations
-          ?.filter((a: any) => a.type === "url_citation")
-          .map((a: any) => `- [${a.title}](${a.url})`) || [];
-      if (urls.length) {
-        parts.push("\n## Sources:");
-        parts.push(...urls.slice(0, 8));
-      }
-    }
-  }
-  return parts.join("\n") || "No results found.";
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = (await res.json()) as ResponsesOutput;
+  return formatResponsesOutput(data);
+}
+
+const COPILOT_HEADERS = {
+  "Content-Type": "application/json",
+  "Copilot-Integration-Id": "vscode-chat",
+  "Editor-Version": "vscode/1.99.0",
+  "User-Agent": "GitHubCopilotChat/0.26.7",
+  "Openai-Intent": "conversation-edits",
+};
+
+function copilotHeaders(token: string) {
+  return { ...COPILOT_HEADERS, Authorization: `Bearer ${token}` };
+}
+
+async function pickCopilotSearchModel(
+  auth: CopilotAuth,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  const res = await fetch(`${auth.baseUrl}/models`, {
+    signal,
+    headers: copilotHeaders(auth.token),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = (await res.json()) as {
+    data?: Array<{ id: string; supported_endpoints?: string[] }>;
+  };
+  return (data.data ?? [])
+    .filter((item) => item.supported_endpoints?.includes("/responses"))
+    .map((item) => item.id)
+    .filter((id) => /^gpt-.*-luna$/i.test(id))
+    .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }))[0];
+}
+
+async function copilotSearch(
+  query: string,
+  auth: CopilotAuth,
+  signal?: AbortSignal,
+): Promise<string> {
+  const model = await pickCopilotSearchModel(auth, signal);
+  if (!model) throw new Error("No GPT Luna model supports the Responses API");
+  return openaiSearch(
+    query,
+    model,
+    {
+      apiKey: auth.token,
+      baseUrl: auth.baseUrl,
+      headers: copilotHeaders(auth.token),
+    },
+    signal,
+  );
 }
 
 async function xaiSearch(
@@ -1003,20 +1112,101 @@ async function httpFetch(url: string, signal?: AbortSignal): Promise<string> {
   );
 }
 
+// ─── API-compatible model search ──────────────────────────────────────────────
+
+function getApiFamilySearchModel(ctx: ExtensionContext) {
+  const active = ctx.model;
+  if (
+    !active ||
+    active.provider === "github-copilot" ||
+    (active.api !== "openai-responses" && active.api !== "anthropic-messages")
+  )
+    return undefined;
+
+  const available = ctx.modelRegistry
+    .getAvailable()
+    .filter((model) => model.provider === active.provider && model.api === active.api);
+  const modelParts = (id: string) => {
+    const normalized = id.replace(/\[[^\]]*\]/g, "");
+    const snapshot = normalized.match(/-(\d{8})$/)?.[1];
+    return {
+      version: normalized.replace(/-\d{8}$/, ""),
+      snapshot: Number(snapshot ?? 0),
+    };
+  };
+  const latest = (models: typeof available) =>
+    [...models].sort((a, b) => {
+      const left = modelParts(a.id);
+      const right = modelParts(b.id);
+      return (
+        right.version.localeCompare(left.version, undefined, { numeric: true }) ||
+        right.snapshot - left.snapshot
+      );
+    })[0];
+
+  if (active.api === "openai-responses")
+    return latest(
+      available.filter(
+        (model) => /gpt/i.test(model.id) && /luna/i.test(model.id),
+      ),
+    );
+  if (active.api === "anthropic-messages")
+    return (
+      latest(available.filter((model) => /sonnet/i.test(model.id))) ??
+      latest(available.filter((model) => /haiku/i.test(model.id)))
+    );
+}
+
+async function configuredApiSearch(
+  query: string,
+  model: NonNullable<ExtensionContext["model"]>,
+  ctx: ExtensionContext,
+  signal?: AbortSignal,
+): Promise<string> {
+  const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
+  if (!auth.ok) throw new Error("Native search credentials are unavailable.");
+
+  const headers = new Headers(model.headers);
+  new Headers(auth.headers).forEach((value, key) => headers.set(key, value));
+  const request: SearchApiConfig = {
+    apiKey: auth.apiKey ?? "",
+    baseUrl: auth.baseUrl || model.baseUrl,
+    headers,
+  };
+  if (model.api === "openai-responses")
+    return openaiSearch(query, model.id, request, signal);
+  if (model.api === "anthropic-messages")
+    return anthropicSearch(query, model.id, request, signal);
+  throw new Error("Unsupported native search API family.");
+}
+
 // ─── Dispatcher ───────────────────────────────────────────────────────────────
 
 async function doSearch(
   query: string,
-  provider: string,
-  model: string,
-  baseUrl: string,
+  ctx: ExtensionContext,
   signal?: AbortSignal,
+  apiFamilyModel?: NonNullable<ExtensionContext["model"]>,
 ): Promise<{ text: string; nativeError?: string }> {
+  const provider = getCurrentProvider(ctx) ?? "";
+  const model = getCurrentModel(ctx);
+  const baseUrl = getCurrentBaseUrl(ctx);
   const apiKey = getApiKey(provider);
+  const copilotAuth = provider === "github-copilot" ? getCopilotAuth() : undefined;
   const cap = PROVIDERS[provider];
+
+  if (apiFamilyModel) {
+    try {
+      return { text: await configuredApiSearch(query, apiFamilyModel, ctx, signal) };
+    } catch {
+      return { text: await ddgSearch(query, signal), nativeError: "request failed" };
+    }
+  }
+
   // claude-bridge uses the `claude` CLI's own subscription auth, so it doesn't
   // need an api_key in pi's auth.json.
-  const hasAuth = !!apiKey || provider === "claude-bridge" || provider === "ollama";
+  const hasAuth =
+    !!apiKey || !!copilotAuth || provider === "claude-bridge" || provider === "ollama";
   if (cap?.nativeSearch && hasAuth) {
     try {
       switch (provider) {
@@ -1025,12 +1215,19 @@ async function doSearch(
         case "google":
           return { text: await googleSearch(query, model, apiKey!, signal) };
         case "openai":
-          return { text: await openaiSearch(query, model, apiKey!, signal) };
+          return {
+            text: await openaiSearch(query, model, { apiKey: apiKey! }, signal),
+          };
         case "xai":
           return { text: await xaiSearch(query, model, apiKey!, signal) };
         case "anthropic":
           return {
-            text: await anthropicSearch(query, model, apiKey!, baseUrl, signal),
+            text: await anthropicSearch(
+              query,
+              model,
+              { apiKey: apiKey!, baseUrl },
+              signal,
+            ),
           };
         case "ollama":
           return { text: await ollamaSearch(query, signal) };
@@ -1038,9 +1235,11 @@ async function doSearch(
           return { text: await ollamaCloudSearch(query, apiKey!, signal) };
         case "claude-bridge":
           return { text: await claudeBridgeSearch(query, signal) };
+        case "github-copilot":
+          return { text: await copilotSearch(query, copilotAuth!, signal) };
       }
-    } catch (err: any) {
-      return { text: await ddgSearch(query, signal), nativeError: err.message };
+    } catch {
+      return { text: await ddgSearch(query, signal), nativeError: "request failed" };
     }
   }
   return { text: await ddgSearch(query, signal) };
@@ -1077,7 +1276,7 @@ export default function searchExtension(pi: ExtensionAPI) {
     name: "web_search",
     label: "Web Search",
     description:
-      "Search the web. Uses native provider search (ZAI MCP, Anthropic, Google, OpenAI, xAI, Ollama, Ollama Cloud) or DuckDuckGo fallback.",
+      "Search the web. Uses native provider search when available, including configured OpenAI Responses and Anthropic Messages models. Falls back to DuckDuckGo.",
     parameters: Type.Object({ query: Type.String({ description: "Search query" }) }),
     async execute(_id, params, signal, onUpdate, ctx) {
       if (!isSearchAvailable(ctx, config))
@@ -1091,27 +1290,29 @@ export default function searchExtension(pi: ExtensionAPI) {
           details: { error: "disabled" },
         };
       const provider = getCurrentProvider(ctx) ?? "";
-      const model = getCurrentModel(ctx);
-      const baseUrl = getCurrentBaseUrl(ctx);
       const cap = PROVIDERS[provider];
+      const apiFamilyModel = getApiFamilySearchModel(ctx);
       const hasNative =
-        !!cap?.nativeSearch &&
-        (!!getApiKey(provider) || provider === "claude-bridge" || provider === "ollama");
+        !!apiFamilyModel ||
+        (!!cap?.nativeSearch &&
+          (!!getApiKey(provider) ||
+            (provider === "github-copilot" && !!getCopilotAuth()) ||
+            provider === "claude-bridge" ||
+            provider === "ollama"));
       onUpdate?.({
         content: [
           {
             type: "text" as const,
-            text: `Searching${hasNative ? ` (native: ${provider})` : " (DuckDuckGo)"}: "${params.query}"...`,
+            text: `Searching${hasNative ? " (native)" : " (DuckDuckGo)"}: "${params.query}"...`,
           },
         ],
       });
       try {
         const { text, nativeError } = await doSearch(
           params.query,
-          provider,
-          model,
-          baseUrl,
+          ctx,
           signal,
+          apiFamilyModel,
         );
         const out = nativeError
           ? `> Native failed (${nativeError.slice(0, 80)}), used DuckDuckGo.\n\n${text}`
@@ -1120,7 +1321,6 @@ export default function searchExtension(pi: ExtensionAPI) {
           content: [{ type: "text" as const, text: out }],
           details: {
             query: params.query,
-            provider,
             method: hasNative && !nativeError ? "native" : "ddg",
           },
         };
@@ -1205,7 +1405,6 @@ export default function searchExtension(pi: ExtensionAPI) {
           content: [{ type: "text" as const, text: out }],
           details: {
             url: params.url,
-            provider,
             method: useNative && !nativeError ? "native" : "local",
           },
         };
@@ -1416,17 +1615,24 @@ export default function searchExtension(pi: ExtensionAPI) {
   function showConfig(ctx: ExtensionContext) {
     const provider = getCurrentProvider(ctx);
     const model = getCurrentModel(ctx);
-    const baseUrl = getCurrentBaseUrl(ctx);
     const cap = provider ? PROVIDERS[provider] : undefined;
+    const apiFamilyModel = getApiFamilySearchModel(ctx);
+    const hasAuth =
+      (ctx.model ? ctx.modelRegistry.hasConfiguredAuth(ctx.model) : false) ||
+      hasCredentials(provider ?? "");
+    const native = apiFamilyModel
+      ? "compatible API"
+      : cap?.nativeSearch
+        ? "provider"
+        : "no";
     ctx.ui.notify(
       [
         `Extension: ${config.enabled ? "enabled" : "disabled"}`,
         `Search: ${config.searchEnabled ? "enabled" : "disabled"} | Fetch: ${config.fetchEnabled ? "enabled" : "disabled"}`,
         ``,
-        `Provider: ${cap?.name ?? provider ?? "?"} ${hasCredentials(provider ?? "") ? "✓" : "✗"}`,
-        `Model: ${model || "?"}`,
-        `Base URL: ${baseUrl || "?"}`,
-        `Native: ${cap?.nativeSearch ? `yes` : "no"} | Fallback: DuckDuckGo`,
+        `Provider: ${cap?.name ?? (provider ? "Custom provider" : "?")} ${hasAuth ? "✓" : "✗"}`,
+        `Model: ${cap ? model || "?" : provider ? "configured model" : "?"}`,
+        `Native: ${native} | Fallback: DuckDuckGo`,
       ].join("\n"),
       "info",
     );
@@ -1451,20 +1657,34 @@ export default function searchExtension(pi: ExtensionAPI) {
     const p = getCurrentProvider(ctx);
     const model = getCurrentModel(ctx);
     const cap = p ? PROVIDERS[p] : undefined;
-    const m =
-      cap?.nativeSearch && hasCredentials(p ?? "")
-        ? `native:${p === "zai" ? "mcp" : p === "claude-bridge" ? "cc-sdk" : p === "ollama" ? "ollama" : p === "ollama-cloud" ? "ollama-cloud" : model || "?"}`
-        : "ddg";
-    const fetchBackend =
-      cap?.nativeFetch && hasCredentials(p ?? "")
-        ? p === "claude-bridge"
-          ? "fetch:cc-sdk"
-          : p === "ollama"
-            ? "fetch:ollama"
-            : p === "ollama-cloud"
-              ? "fetch:ollama-cloud"
-              : "fetch"
-        : "fetch";
+    const apiFamilyModel = getApiFamilySearchModel(ctx);
+    let m = "ddg";
+    if (apiFamilyModel) {
+      m = "native:api";
+    } else if (cap?.nativeSearch && hasCredentials(p ?? "")) {
+      switch (p) {
+        case "zai":
+          m = "native:mcp";
+          break;
+        case "claude-bridge":
+          m = "native:cc-sdk";
+          break;
+        case "ollama":
+          m = "native:ollama";
+          break;
+        case "ollama-cloud":
+          m = "native:ollama-cloud";
+          break;
+        default:
+          m = `native:${model || "?"}`;
+      }
+    }
+    let fetchBackend = "fetch";
+    if (cap?.nativeFetch && hasCredentials(p ?? "")) {
+      if (p === "claude-bridge") fetchBackend = "fetch:cc-sdk";
+      else if (p === "ollama") fetchBackend = "fetch:ollama";
+      else if (p === "ollama-cloud") fetchBackend = "fetch:ollama-cloud";
+    }
     const parts: string[] = [];
     if (config.searchEnabled) parts.push(`search:${m}`);
     if (config.fetchEnabled) parts.push(fetchBackend);
