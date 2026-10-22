@@ -1,7 +1,10 @@
 # Provider capabilities registry
 # Each entry lists which native tools the provider supports.
 # When a provider has native support, the extension delegates to it.
-# When not, the extension uses a generic HTTP-based implementation.
+# Custom models can also use native search through Pi's model registry:
+# openai-responses selects the newest GPT Luna model; anthropic-messages selects
+# the newest Sonnet model, or Haiku when no Sonnet model is available.
+# Other models use DuckDuckGo when no native search route is available.
 
 providers:
   # --- Providers with native web search ---
@@ -46,12 +49,14 @@ providers:
     native_fetch: true
     search_type: "zai_search"
 
-  # --- Providers that need HTTP-based fallback ---
+  # --- Additional native search through a compatible API family ---
   anthropic:
     name: "Anthropic"
-    native_search: false
+    native_search: true
     native_fetch: false
+    search_type: "anthropic_web_search_server_tool"
 
+  # --- Providers that need DuckDuckGo fallback ---
   deepseek:
     name: "DeepSeek"
     native_search: false
@@ -109,8 +114,10 @@ providers:
 
   github-copilot:
     name: "GitHub Copilot"
-    native_search: false
+    native_search: true
     native_fetch: false
+    # Uses the Copilot Responses API web_search tool
+    search_type: "copilot_responses_web_search"
 
   vercel:
     name: "Vercel AI Gateway"
@@ -121,3 +128,23 @@ providers:
     name: "OpenCode"
     native_search: false
     native_fetch: false
+    search_type: ""
+
+  ollama:
+    name: "Ollama (local)"
+    native_search: true
+    native_fetch: true
+    # Uses Ollama's experimental /api/experimental/web_search and web_fetch endpoints
+    # Requires local Ollama instance running with web search enabled
+    # Respects OLLAMA_HOST env var (default: http://localhost:11434)
+    # May require `ollama signin` for authentication
+    search_type: "ollama_experimental"
+
+  ollama-cloud:
+    name: "Ollama Cloud"
+    native_search: true
+    native_fetch: true
+    # Uses Ollama Cloud's /api/web_search and /api/web_fetch endpoints
+    # Requires OLLAMA_API_KEY env var or auth.json entry
+    # Respects OLLAMA_API_BASE env var (default: https://ollama.com)
+    search_type: "ollama_cloud"
